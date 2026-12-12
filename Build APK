@@ -1,0 +1,478 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Buat proyek Android
+        run: |
+          cat > settings.gradle.kts <<'ZZEOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AutoClicker"
+          include(":app")
+          ZZEOF
+          cat > build.gradle.kts <<'ZZEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          ZZEOF
+          cat > gradle.properties <<'ZZEOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          ZZEOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'ZZEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.autoclicker"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.autoclicker"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          ZZEOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'ZZEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".AutoClickService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config" />
+                  </service>
+              </application>
+          </manifest>
+          ZZEOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_service_config.xml <<'ZZEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/service_desc"
+              android:notificationTimeout="100" />
+          ZZEOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'ZZEOF'
+          <resources>
+              <string name="app_name">Auto Click</string>
+              <string name="service_desc">Melakukan ketukan otomatis di titik yang Anda pilih.</string>
+          </resources>
+          ZZEOF
+          mkdir -p app/src/main/java/com/example/autoclicker
+          cat > app/src/main/java/com/example/autoclicker/MainActivity.kt <<'ZZEOF'
+          package com.example.autoclicker
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val info = TextView(this).apply {
+                      textSize = 16f
+                      setPadding(48, 64, 48, 32)
+                      text = "Cara pakai:\n\n" +
+                          "1. Tekan tombol di bawah, pilih \"Auto Click\", lalu aktifkan.\n" +
+                          "2. Panel melayang muncul. Seret lingkaran merah (1) ke titik yang ingin diklik.\n" +
+                          "3. Tombol \"1 titik\" diganti \"2 titik\" untuk memunculkan lingkaran biru (2). " +
+                          "Klik akan bergantian 1, 2, 1, 2...\n" +
+                          "4. Tombol ⟳ mengatur auto refresh (tarik layar ke bawah) tiap 5/10/30/60 detik. " +
+                          "Setelah refresh, klik berhenti 2 detik menunggu halaman dimuat.\n" +
+                          "5. ▶ mulai, ⏸ berhenti. Tombol ms mengganti kecepatan, ✥ memindahkan panel, ✕ menutup."
+                  }
+                  val btn = Button(this).apply {
+                      text = "Buka Pengaturan Aksesibilitas"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      }
+                  }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      addView(info)
+                      addView(btn)
+                  })
+              }
+          }
+          ZZEOF
+          mkdir -p app/src/main/java/com/example/autoclicker
+          cat > app/src/main/java/com/example/autoclicker/AutoClickService.kt <<'ZZEOF'
+          package com.example.autoclicker
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Color
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class AutoClickService : AccessibilityService() {
+
+              private class Marker(val view: TextView, val params: WindowManager.LayoutParams)
+
+              private lateinit var wm: WindowManager
+              private val handler = Handler(Looper.getMainLooper())
+
+              private var panel: LinearLayout? = null
+              private lateinit var panelParams: WindowManager.LayoutParams
+              private var marker1: Marker? = null
+              private var marker2: Marker? = null
+              private lateinit var startBtn: TextView
+              private lateinit var speedBtn: TextView
+              private lateinit var pointsBtn: TextView
+              private lateinit var refreshBtn: TextView
+
+              private var running = false
+              private var twoPoints = false      // false = 1 titik, true = 2 titik (bergantian)
+              private var nextIsSecond = false
+              private var lastRefresh = 0L
+
+              private val intervals = longArrayOf(50, 100, 200, 500, 1000)   // ms antar klik
+              private var intervalIdx = 1
+              private val refreshOptions = longArrayOf(0, 5, 10, 30, 60)     // detik, 0 = mati
+              private var refreshIdx = 0
+              private val refreshWaitMs = 2000L                              // jeda tunggu halaman dimuat
+
+              // ---------- Siklus hidup ----------
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  if (panel != null) return
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+
+                  val dm = resources.displayMetrics
+                  val half = dp(56) / 2
+                  val cx = dm.widthPixels / 2 - half
+                  val cy = dm.heightPixels / 2
+                  marker1 = buildMarker("1", Color.argb(170, 229, 57, 53), cx - dp(50), cy)
+                  marker2 = buildMarker("2", Color.argb(170, 30, 136, 229), cx + dp(50), cy)
+                  marker2?.let { it.view.visibility = View.GONE }
+
+                  buildPanel()
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              override fun onDestroy() {
+                  running = false
+                  handler.removeCallbacksAndMessages(null)
+                  try {
+                      panel?.let { wm.removeView(it) }
+                      marker1?.let { wm.removeView(it.view) }
+                      marker2?.let { wm.removeView(it.view) }
+                  } catch (e: Exception) {
+                  }
+                  panel = null
+                  marker1 = null
+                  marker2 = null
+                  super.onDestroy()
+              }
+
+              // ---------- Tampilan ----------
+              private fun buildMarker(caption: String, fill: Int, x: Int, y: Int): Marker {
+                  val size = dp(56)
+                  val v = TextView(this).apply {
+                      this.text = caption
+                      textSize = 24f
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(fill)
+                          setStroke(dp(2), Color.WHITE)
+                      }
+                  }
+                  val p = overlayParams(size, size, x, y)
+                  wm.addView(v, p)
+                  drag(v, v, p)
+                  return Marker(v, p)
+              }
+
+              private fun buildPanel() {
+                  val bar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(4), dp(4), dp(4), dp(4))
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(24).toFloat()
+                          setColor(Color.argb(225, 33, 33, 33))
+                      }
+                  }
+                  val handle = label("✥")
+                  startBtn = label("▶").apply { setOnClickListener { toggle() } }
+                  speedBtn = label("${intervals[intervalIdx]}ms").apply { setOnClickListener { cycleSpeed() } }
+                  pointsBtn = label("1 titik").apply { setOnClickListener { togglePoints() } }
+                  refreshBtn = label("⟳ off").apply { setOnClickListener { cycleRefresh() } }
+                  val exit = label("✕").apply {
+                      setOnClickListener {
+                          stopClicking()
+                          disableSelf()
+                      }
+                  }
+                  listOf(handle, startBtn, speedBtn, pointsBtn, refreshBtn, exit).forEach { bar.addView(it) }
+
+                  panelParams = overlayParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      dp(4), dp(120)
+                  )
+                  wm.addView(bar, panelParams)
+                  drag(handle, bar, panelParams)
+                  panel = bar
+              }
+
+              private fun label(t: String) = TextView(this).apply {
+                  text = t
+                  setTextColor(Color.WHITE)
+                  textSize = 14f
+                  setPadding(dp(9), dp(8), dp(9), dp(8))
+              }
+
+              private fun flagsFor(touchable: Boolean) =
+                  if (touchable) {
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                  } else {
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                  }
+
+              private fun overlayParams(w: Int, h: Int, x: Int, y: Int) = WindowManager.LayoutParams(
+                  w, h,
+                  WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                  PixelFormat.TRANSLUCENT
+              ).apply {
+                  gravity = Gravity.TOP or Gravity.START
+                  this.x = x
+                  this.y = y
+              }
+
+              private fun drag(handle: View, view: View, p: WindowManager.LayoutParams) {
+                  var sx = 0
+                  var sy = 0
+                  var tx = 0f
+                  var ty = 0f
+                  handle.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              sx = p.x; sy = p.y; tx = e.rawX; ty = e.rawY
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              p.x = sx + (e.rawX - tx).toInt()
+                              p.y = sy + (e.rawY - ty).toInt()
+                              wm.updateViewLayout(view, p)
+                          }
+                      }
+                      true
+                  }
+              }
+
+              private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
+
+              // ---------- Pengaturan di panel ----------
+              private fun cycleSpeed() {
+                  intervalIdx = (intervalIdx + 1) % intervals.size
+                  speedBtn.text = "${intervals[intervalIdx]}ms"
+              }
+
+              private fun togglePoints() {
+                  twoPoints = !twoPoints
+                  nextIsSecond = false
+                  pointsBtn.text = if (twoPoints) "2 titik" else "1 titik"
+                  marker2?.let { it.view.visibility = if (twoPoints) View.VISIBLE else View.GONE }
+              }
+
+              private fun cycleRefresh() {
+                  refreshIdx = (refreshIdx + 1) % refreshOptions.size
+                  lastRefresh = SystemClock.uptimeMillis()
+                  refreshBtn.text = if (refreshIdx == 0) "⟳ off" else "⟳ ${refreshOptions[refreshIdx]}s"
+              }
+
+              // ---------- Logika klik ----------
+              private fun toggle() = if (running) stopClicking() else startClicking()
+
+              private fun startClicking() {
+                  running = true
+                  nextIsSecond = false
+                  lastRefresh = SystemClock.uptimeMillis()
+                  startBtn.text = "⏸"
+                  setMarkersTouchable(false) // agar ketukan menembus lingkaran
+                  handler.post(clicker)
+              }
+
+              private fun stopClicking() {
+                  running = false
+                  handler.removeCallbacks(clicker)
+                  if (::startBtn.isInitialized) startBtn.text = "▶"
+                  setMarkersTouchable(true)
+                  setPanelTouchable(true)
+              }
+
+              private fun setMarkersTouchable(touchable: Boolean) {
+                  for (m in listOfNotNull(marker1, marker2)) {
+                      m.params.flags = flagsFor(touchable)
+                      wm.updateViewLayout(m.view, m.params)
+                  }
+              }
+
+              private fun setPanelTouchable(touchable: Boolean) {
+                  val v = panel ?: return
+                  panelParams.flags = flagsFor(touchable)
+                  wm.updateViewLayout(v, panelParams)
+              }
+
+              private val clicker = object : Runnable {
+                  override fun run() {
+                      if (!running) return
+                      val now = SystemClock.uptimeMillis()
+                      val refreshMs = refreshOptions[refreshIdx] * 1000
+
+                      // Auto refresh: tarik layar ke bawah, lalu tunggu halaman dimuat
+                      if (refreshMs > 0 && now - lastRefresh >= refreshMs) {
+                          lastRefresh = now
+                          nextIsSecond = false
+                          refreshPage()
+                          handler.postDelayed(this, refreshWaitMs)
+                          return
+                      }
+
+                      // Klik titik 1, atau bergantian titik 1 -> titik 2
+                      val m = if (twoPoints && nextIsSecond) marker2 else marker1
+                      m?.let { tap(it) }
+                      if (twoPoints) nextIsSecond = !nextIsSecond
+
+                      handler.postDelayed(this, intervals[intervalIdx])
+                  }
+              }
+
+              private fun tap(m: Marker) {
+                  val loc = IntArray(2)
+                  m.view.getLocationOnScreen(loc)
+                  val path = Path().apply {
+                      moveTo(loc[0] + m.view.width / 2f, loc[1] + m.view.height / 2f)
+                  }
+                  val stroke = GestureDescription.StrokeDescription(path, 0, 20)
+                  dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+              }
+
+              private fun refreshPage() {
+                  val dm = resources.displayMetrics
+                  val x = dm.widthPixels / 2f
+                  val path = Path().apply {
+                      moveTo(x, dm.heightPixels * 0.30f)
+                      lineTo(x, dm.heightPixels * 0.75f)
+                  }
+                  val stroke = GestureDescription.StrokeDescription(path, 0, 400)
+                  setPanelTouchable(false) // agar gestur tarik tidak tertahan panel
+                  val ok = dispatchGesture(
+                      GestureDescription.Builder().addStroke(stroke).build(),
+                      object : AccessibilityService.GestureResultCallback() {
+                          override fun onCompleted(gestureDescription: GestureDescription?) {
+                              setPanelTouchable(true)
+                          }
+
+                          override fun onCancelled(gestureDescription: GestureDescription?) {
+                              setPanelTouchable(true)
+                          }
+                      },
+                      null
+                  )
+                  if (!ok) setPanelTouchable(true)
+              }
+          }
+          ZZEOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoClicker-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Terbitkan ke Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Auto Click v${{ github.run_number }}" \
+            --notes "APK debug siap install."
